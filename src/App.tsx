@@ -1,9 +1,50 @@
-import { useEffect, useMemo, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
+import {
+  BarChart3,
+  Filter,
+  Info,
+  LayoutDashboard,
+  Plus,
+  StickyNote,
+  Table2,
+  TrendingUp,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityTimeline, type ActivityEvent } from './components/ActivityTimeline';
+import { DeviceShare } from './components/DeviceShare';
+import { NotesCard } from './components/NotesCard';
+import { ResumeBanner } from './components/ResumeBanner';
 import { StatusBar } from './components/StatusBar';
-import { WidgetCard } from './components/WidgetCard';
+import { ToastStack, type ToastMessage } from './components/Toast';
+import { TopBar } from './components/TopBar';
+import { Button } from './components/ui/Button';
+import { Card } from './components/ui/Card';
+import { Select } from './components/ui/Select';
+import { TextField } from './components/ui/TextField';
+import { WidgetGrid } from './components/WidgetGrid';
+import { WorkflowStepper } from './components/WorkflowStepper';
 import { useWorkspace } from './hooks/useWorkspace';
-import { addChartPoint, addTableRow, addWidget, removeChartPoint, removeWidget, resolveNoteConflict, updateChartPoint, updateDeviceNoteDraft, updateTableCell, updateWidgetConfig, updateWorkspaceField } from './model/workspace';
-import { isValidWorkspaceId, MAX_CALCULATION_LENGTH, MAX_NOTE_LENGTH, MAX_TITLE_LENGTH, type WorkflowStage, type WidgetKind } from './model/schema';
+import {
+  isValidWorkspaceId,
+  MAX_TITLE_LENGTH,
+  type WidgetKind,
+  type WorkflowStage,
+} from './model/schema';
+import {
+  addChartPoint,
+  addTableRow,
+  addWidget,
+  removeChartPoint,
+  removeWidget,
+  resolveNoteConflict,
+  updateChartPoint,
+  updateDeviceNoteDraft,
+  updateTableCell,
+  updateWidgetConfig,
+  updateWorkspaceField,
+} from './model/workspace';
+
 const DEFAULT_ROOM = 'my-dashboard';
 
 function roomFromUrl(): string {
@@ -20,8 +61,73 @@ export default function App() {
   const [noteBranchId, setNoteBranchId] = useState<string | null>(null);
   const [noteBaseVersionId, setNoteBaseVersionId] = useState<string | null>(null);
   const [mergeDraft, setMergeDraft] = useState('');
+  const [pulsingWidgetId, setPulsingWidgetId] = useState<string | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('statesync:theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [browserOnline, setBrowserOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [events, setEvents] = useState<ActivityEvent[]>([]);
+
   const session = useWorkspace(workspaceId);
   const { workspace, doc } = session;
+  const prevConnectionRef = useRef(session.connection);
+
+  const pushToast = useCallback((tone: ToastMessage['tone'], message: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 3400);
+  }, []);
+
+  const logEvent = useCallback((label: string, detail?: string) => {
+    setEvents((prev) => [
+      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, label, detail, timestamp: Date.now() },
+      ...prev.slice(0, 19),
+    ]);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem('statesync:theme', theme);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      setBrowserOnline(true);
+      logEvent('Network restored', 'Exchanging queued updates');
+      pushToast('info', 'Back online — syncing local changes');
+    };
+    const onOffline = () => {
+      setBrowserOnline(false);
+      logEvent('Went offline', 'Edits continue locally in IndexedDB');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [logEvent, pushToast]);
+
+  useEffect(() => {
+    if (prevConnectionRef.current === 'disconnected' && session.connection === 'connected') {
+      logEvent('Reconnected to sync server');
+      pushToast('ok', 'Reconnected & synced');
+    }
+    prevConnectionRef.current = session.connection;
+  }, [session.connection, logEvent, pushToast]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -34,32 +140,71 @@ export default function App() {
     setNoteBranchId(null);
     setNoteBaseVersionId(null);
     setMergeDraft('');
+    setEvents([]);
   }, [workspaceId]);
 
   useEffect(() => {
     if (!copyMessage) return;
-    const timeout = window.setTimeout(() => setCopyMessage(''), 2200);
+    const timeout = window.setTimeout(() => setCopyMessage(''), 2400);
     return () => window.clearTimeout(timeout);
   }, [copyMessage]);
 
+  // Keep noteBranchId & noteBaseVersionId aligned with the single active leaf when no conflict exists,
+  // so resolving a conflict on Device A immediately updates the active branch on Device B.
+  useEffect(() => {
+    if (!workspace) return;
+    const { hasConflict, currentVersionIds } = workspace.draft.note;
+    if (!hasConflict && currentVersionIds.length === 1) {
+      const activeId = currentVersionIds[0];
+      if (noteBranchId !== activeId || noteBaseVersionId !== activeId) {
+        setNoteBranchId(activeId);
+        setNoteBaseVersionId(activeId);
+        try {
+          sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, activeId);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }, [workspace, workspaceId, noteBranchId, noteBaseVersionId]);
+
+  useEffect(() => {
+    if (!workspace?.draft.note.hasConflict) return;
+    const text = workspace.draft.note.versions
+      .filter((version) => workspace.draft.note.currentVersionIds.includes(version.id))
+      .map((version) => version.text)
+      .join('\n\n');
+    setMergeDraft(text);
+  }, [workspace?.draft.note.currentVersionIds.join('|'), workspace?.draft.note.hasConflict]);
+
   const update = (path: string[], value: unknown) => {
-    try { setLocalError(null); updateWorkspaceField(doc, path, value); }
-    catch (error) { setLocalError(error instanceof Error ? error.message : 'Could not update workspace.'); }
+    try {
+      setLocalError(null);
+      updateWorkspaceField(doc, path, value);
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : 'Could not update workspace.');
+    }
   };
 
   const joinWorkspace = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const next = roomInput.trim();
-    if (!isValidWorkspaceId(next)) { setLocalError('Use 1–64 letters, numbers, hyphens, or underscores for the workspace ID.'); return; }
+    if (!isValidWorkspaceId(next)) {
+      setLocalError('Use 1–64 letters, numbers, hyphens, or underscores for the workspace ID.');
+      return;
+    }
     setLocalError(null);
     setCopyMessage('');
     setWorkspaceId(next);
   };
 
+  const shareUrl = `${window.location.origin}${window.location.pathname}?workspace=${encodeURIComponent(workspaceId)}`;
+
   const copyJoinLink = async () => {
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopyMessage('Workspace link copied');
+      pushToast('ok', 'Workspace link copied');
     } catch {
       setCopyMessage('Clipboard unavailable — copy the link shown here');
     }
@@ -68,6 +213,7 @@ export default function App() {
   const removeWidgetFromWorkspace = (widgetId: string) => {
     setLocalError(null);
     removeWidget(doc, widgetId);
+    logEvent('Removed widget');
   };
 
   const addWidgetToWorkspace = (kind: WidgetKind) => {
@@ -76,36 +222,39 @@ export default function App() {
       const widget = addWidget(doc, kind);
       update(['ui', 'selectedWidgetId'], widget.id);
       setWidgetChooserOpen(false);
+      logEvent(`Added ${kind} widget`);
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Could not add widget.');
     }
   };
 
-  const toggleWidgetChooser = () => setWidgetChooserOpen((open) => !open);
-
-  const moveStage = (stage: WorkflowStage) => update(['workflow', 'stage'], stage);
+  const moveStage = (stage: WorkflowStage) => {
+    update(['workflow', 'stage'], stage);
+    logEvent(`Moved workflow to ${stage}`);
+  };
 
   const noteText = useMemo(() => {
     const note = workspace?.draft.note;
     if (!note) return '';
-    return note.versions.find((version) => version.id === noteBranchId)?.text
-      ?? note.versions.find((version) => version.id === note.currentVersionIds[0])?.text
-      ?? '';
-  }, [workspace?.draft.note.versions, workspace?.draft.note.currentVersionIds, noteBranchId]);
-
-  useEffect(() => {
-    if (!workspace || noteBaseVersionId !== null || workspace.draft.note.currentVersionIds.length === 0) return;
-    const baseId = workspace.draft.note.currentVersionIds[0];
-    setNoteBaseVersionId(baseId);
-    const storageKey = `statesync:${workspaceId}:note-branch`;
-    try { setNoteBranchId(sessionStorage.getItem(storageKey)); } catch { setNoteBranchId(null); }
-  }, [workspace, workspaceId, noteBaseVersionId]);
+    if (!note.hasConflict && note.currentVersionIds.length === 1) {
+      return note.versions.find((v) => v.id === note.currentVersionIds[0])?.text ?? '';
+    }
+    return (
+      note.versions.find((version) => version.id === noteBranchId)?.text ??
+      note.versions.find((version) => version.id === note.currentVersionIds[0])?.text ??
+      ''
+    );
+  }, [workspace?.draft.note.versions, workspace?.draft.note.currentVersionIds, workspace?.draft.note.hasConflict, noteBranchId]);
 
   const editNote = (text: string) => {
     try {
       const id = updateDeviceNoteDraft(doc, workspaceId, noteBranchId, noteBaseVersionId, text);
       setNoteBranchId(id);
-      try { sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, id); } catch { /* Yjs + IndexedDB still retain the edit. */ }
+      try {
+        sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, id);
+      } catch {
+        /* ignore */
+      }
       setLocalError(null);
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Could not save this note draft.');
@@ -117,9 +266,15 @@ export default function App() {
       const id = resolveNoteConflict(doc, text);
       setNoteBranchId(id);
       setNoteBaseVersionId(id);
-      try { sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, id); } catch { /* The resolution is already in the shared Yjs document. */ }
+      try {
+        sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, id);
+      } catch {
+        /* ignore */
+      }
       setMergeDraft('');
       setLocalError(null);
+      logEvent('Merged competing note drafts');
+      pushToast('ok', 'Note conflict resolved across devices');
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Could not resolve note versions.');
     }
@@ -139,106 +294,386 @@ export default function App() {
       const id = resolveNoteConflict(doc, branch.text);
       setNoteBranchId(id);
       setNoteBaseVersionId(id);
-      try { sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, id); } catch { /* The resolution is already in the shared Yjs document. */ }
+      try {
+        sessionStorage.setItem(`statesync:${workspaceId}:note-branch`, id);
+      } catch {
+        /* ignore */
+      }
       setMergeDraft('');
       setLocalError(null);
+      logEvent('Kept selected note draft', branch.authorLabel);
+      pushToast('ok', `Kept ${branch.authorLabel}’s draft`);
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Could not keep this draft.');
     }
   };
 
-  useEffect(() => {
-    if (!workspace?.draft.note.hasConflict) return;
-    const text = workspace.draft.note.versions.filter((version) => workspace.draft.note.currentVersionIds.includes(version.id)).map((version) => version.text).join('\n\n');
-    setMergeDraft(text);
-  }, [workspace?.draft.note.currentVersionIds.join('|'), workspace?.draft.note.hasConflict]);
+  const deviceLabels = useMemo(() => {
+    const labels = new Set<string>();
+    try {
+      const local = localStorage.getItem('statesync:device-label');
+      if (local) labels.add(local);
+    } catch {
+      /* ignore */
+    }
+    if (workspace) {
+      for (const version of workspace.draft.note.versions) {
+        if (version.authorLabel && version.authorLabel !== 'Starting note') {
+          labels.add(version.authorLabel);
+        }
+      }
+    }
+    if (labels.size === 0) labels.add('This device');
+    return [...labels];
+  }, [workspace]);
 
   if (session.error && !session.localReady) {
-    return <main className="loading-screen"><div className="loading-mark">S</div><h1>Workspace needs attention</h1><p>{session.error}</p></main>;
+    return (
+      <main className="loading-screen">
+        <div className="loading-mark">S</div>
+        <h1>Workspace needs attention</h1>
+        <p>{session.error}</p>
+      </main>
+    );
   }
 
   if (session.error && session.localReady && !workspace) {
     return (
-      <main className="loading-screen"><div className="loading-mark">S</div><h1>We kept your workspace safe</h1><p>{session.error}</p><p>Nothing was replaced. Open a different workspace ID or recover the original saved data.</p></main>
+      <main className="loading-screen">
+        <div className="loading-mark">S</div>
+        <h1>We kept your workspace safe</h1>
+        <p>{session.error}</p>
+        <p>Nothing was replaced. Open a different workspace ID or recover the original saved data.</p>
+      </main>
     );
   }
 
   if (!session.localReady || !workspace) {
-    return <main className="loading-screen"><div className="loading-mark">S</div><div className="loading-spinner" /><h1>Picking up where you left off</h1><p>Restoring this device’s saved workspace…</p><StatusBar localReady={session.localReady} connection={session.connection} synced={session.synced} /></main>;
+    return (
+      <main className="loading-screen">
+        <div className="loading-mark">S</div>
+        <div className="loading-spinner" />
+        <h1>Picking up where you left off</h1>
+        <p>Restoring this device’s saved workspace…</p>
+        <StatusBar localReady={session.localReady} connection={session.connection} synced={session.synced} />
+      </main>
+    );
   }
 
-  const stages: WorkflowStage[] = ['design', 'review', 'complete'];
-  const workflowIndex = stages.indexOf(workspace.workflow.stage);
-  const selectedWidget = workspace.dashboard.widgets.find((item) => item.id === workspace.ui.selectedWidgetId) ?? workspace.dashboard.widgets[0] ?? null;
-  const shareUrl = `${window.location.origin}${window.location.pathname}?workspace=${encodeURIComponent(workspaceId)}`;
+  const selectedWidget =
+    workspace.dashboard.widgets.find((item) => item.id === workspace.ui.selectedWidgetId) ??
+    workspace.dashboard.widgets[0] ??
+    null;
+
+  const lastDeviceLabel =
+    workspace.draft.note.versions[workspace.draft.note.versions.length - 1]?.authorLabel ||
+    deviceLabels[0] ||
+    'This device';
+
+  const unsavedSummary = `${workspace.dashboard.widgets.length} widgets${
+    workspace.draft.temporaryCalculation ? ' · active calculation' : ''
+  }`;
+
+  const handleContinue = () => {
+    const targetId = workspace.draft.note.hasConflict ? 'note-conflict' : 'dashboard-editor';
+    const target = document.getElementById(targetId);
+    target?.scrollIntoView({ behavior: 'smooth' });
+    target?.focus();
+    if (!workspace.draft.note.hasConflict && selectedWidget) {
+      setPulsingWidgetId(selectedWidget.id);
+      window.setTimeout(() => setPulsingWidgetId(null), 1500);
+    }
+  };
 
   return (
-    <div className="app-shell">
-      <aside className="rail" aria-label="Workspace navigation">
-        <a className="brand-mark" href="#home" aria-label="StateSync dashboard">S</a>
-        <div className="rail-rule" />
-        <a className="rail-button active rail-link" href="#dashboard-editor" aria-label="Dashboard" aria-current="page" title="Dashboard"><span>▦</span></a>
-        <button className="rail-button" type="button" aria-label="Focus filters" title="Show dashboard filters" onClick={() => document.getElementById('filters-section')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}><span>☷</span></button>
-        <button className="rail-button" type="button" aria-label="Focus working notes" title="Show working notes" onClick={() => document.getElementById('working-notes')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}><span>◷</span></button>
-        <div className="rail-bottom"><span className="avatar avatar-rail" aria-label="Demo user Manu">M</span><button className="rail-button" type="button" aria-label="Workspace status information" title="Local saves are stored in this browser. Live sync uses the connected WebSocket server; the server currently stores data in memory only." onClick={() => document.getElementById('sync-status')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}><span>ⓘ</span></button></div>
-      </aside>
+    <MotionConfig reducedMotion="user">
+      <div className="app-shell">
+        <aside className="rail" aria-label="Workspace navigation">
+          <a className="brand-mark" href="#dashboard-editor" aria-label="StateSync dashboard">
+            S
+          </a>
+          <div className="rail-divider" />
+          <nav className="rail-nav">
+            <a className="rail-button active" href="#dashboard-editor" aria-label="Dashboard" aria-current="page" title="Dashboard">
+              <LayoutDashboard size={18} />
+            </a>
+            <button
+              className="rail-button"
+              type="button"
+              aria-label="Focus filters"
+              title="Toggle filters"
+              onClick={() => update(['ui', 'openPanel'], workspace.ui.openPanel === 'filters' ? null : 'filters')}
+            >
+              <Filter size={18} />
+            </button>
+            <button
+              className="rail-button"
+              type="button"
+              aria-label="Focus working notes"
+              title="Working notes"
+              onClick={() => document.getElementById('working-notes')?.scrollIntoView({ behavior: 'smooth' })}
+            >
+              <StickyNote size={18} />
+            </button>
+          </nav>
+          <div className="rail-bottom">
+            <button
+              className="rail-button"
+              type="button"
+              aria-label="Workspace status information"
+              title="Sync info"
+              onClick={() => document.getElementById('sync-status')?.scrollIntoView({ behavior: 'smooth' })}
+            >
+              <Info size={18} />
+            </button>
+          </div>
+        </aside>
 
-      <main className="main-area">
-        <header className="topbar">
-          <div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>Overview</strong><span className="workspace-badge"><span className="tiny-dot" />{workspaceId}</span></div>
-          <div className="topbar-actions"><span className="avatar avatar-small" aria-hidden="true">M</span><span className="user-name">Manu S. <span className="demo-label">DEMO</span></span><span className="topbar-divider" /><a className="icon-button help-button" aria-label="Read project and sync limitations" title="About this demo: device-local IndexedDB plus a memory-only WebSocket sync server." href="#sync-status">?</a></div>
-        </header>
+        <main className="main-area">
+          <TopBar
+            workspaceId={workspaceId}
+            dashboardTitle={workspace.dashboard.title}
+            localReady={session.localReady}
+            connection={session.connection}
+            synced={session.synced}
+            hasConflict={workspace.draft.note.hasConflict}
+            browserOnline={browserOnline}
+            deviceLabels={deviceLabels}
+            theme={theme}
+            onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+            onConflictClick={() => document.getElementById('note-conflict')?.scrollIntoView({ behavior: 'smooth' })}
+          />
 
-        <div className="page-content">
-          <section className="welcome-row">
-            <div><p className="eyebrow"><span className="eyebrow-mark">✳</span> YOUR WORKSPACE, IN SYNC</p><h1>Good morning, Manu <span className="wave">✳</span></h1><p className="welcome-subtitle">Your work is right where you left it. Pick up whenever you’re ready.</p></div>
-            <div className="welcome-date"><span className="date-icon">◷</span><span>Tuesday, 12 December</span></div>
-          </section>
+          <div className="page-content">
+            <ResumeBanner
+              dashboardTitle={workspace.dashboard.title}
+              stage={workspace.workflow.stage}
+              selectedWidget={selectedWidget}
+              hasConflict={workspace.draft.note.hasConflict}
+              unsavedSummary={unsavedSummary}
+              lastDeviceLabel={lastDeviceLabel}
+              onContinue={handleContinue}
+            />
 
-          <section className="resume-card" aria-label="Restored working state">
-            <div className="resume-icon"><span>↗</span></div>
-            <div className="resume-copy"><span className="resume-kicker">PICKING UP WHERE YOU LEFT OFF</span><h2>You were designing this dashboard</h2><p>Your edits are saved and ready whenever you are.</p></div>
-            <div className="resume-details"><div><span className="resume-detail-icon">▦</span><span>Stage</span><strong>{workspace.workflow.stage === 'design' ? 'Designing' : workspace.workflow.stage === 'review' ? 'In review' : 'Complete'}</strong></div><div><span className="resume-detail-icon">◉</span><span>Selected</span><strong>{selectedWidget ? String(selectedWidget.config.label ?? selectedWidget.kind) : 'No widget'}</strong></div></div>
-            <button className="resume-button" type="button" onClick={() => { document.getElementById(workspace.draft.note.hasConflict ? 'note-conflict' : 'dashboard-editor')?.scrollIntoView({ behavior: 'smooth' }); document.getElementById(workspace.draft.note.hasConflict ? 'note-conflict' : 'dashboard-editor')?.focus(); }}>{workspace.draft.note.hasConflict ? 'Review note conflict' : 'Continue working'} <span>→</span></button>
-          </section>
+            <WorkflowStepper stage={workspace.workflow.stage} onChangeStage={moveStage} />
 
-          <div className="section-heading"><div><div className="heading-title-line"><h2>Your dashboard</h2><span className="live-badge"><span className="tiny-dot" />Live workspace</span></div><p>Editable sample analytics. Add real chart points and table rows below.</p></div><div className="dashboard-actions"><button className="quiet-button" type="button" aria-expanded={workspace.ui.openPanel === 'filters'} aria-controls="filters-section" onClick={() => update(['ui', 'openPanel'], workspace.ui.openPanel === 'filters' ? null : 'filters')}><span>☷</span> Filters <span className="button-count">{Object.keys(workspace.filters).length}</span></button><button className="primary-button" type="button" aria-expanded={widgetChooserOpen} onClick={toggleWidgetChooser}><span>＋</span> Add widget</button></div></div>
+            {localError && (
+              <p
+                role="alert"
+                style={{
+                  margin: 0,
+                  padding: '10px 14px',
+                  borderRadius: 'var(--radius-md)',
+                  background: 'var(--status-err-bg)',
+                  border: '1px solid var(--status-err-border)',
+                  color: 'var(--status-err)',
+                  fontSize: 13,
+                }}
+              >
+                {localError}
+              </p>
+            )}
 
-          {localError && <p className="inline-error" role="alert">{localError}</p>}
+            <div className="workspace-layout">
+              <div className="workspace-main-col">
+                <div className="section-header">
+                  <div>
+                    <h2>Your dashboard</h2>
+                    <p>All widget edits, filters, and selections sync across connected devices.</p>
+                  </div>
 
-          {workspace.ui.openPanel === 'filters' && <section className="filter-panel" id="filters-section"><div><label htmlFor="period-filter">Reporting period</label><select id="period-filter" value={workspace.filters.period ?? 'Last 30 days'} onChange={(event) => update(['filters', 'period'], event.target.value)}><option>Last 7 days</option><option>Last 30 days</option><option>This quarter</option><option>Year to date</option></select></div><div><label htmlFor="region-filter">Region</label><select id="region-filter" value={workspace.filters.region ?? 'All regions'} onChange={(event) => update(['filters', 'region'], event.target.value)}><option>All regions</option><option>North</option><option>South</option><option>East</option><option>West</option></select></div><span className="filter-sync-note">Filter choices sync with your workspace.</span></section>}
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <Button
+                      variant="secondary"
+                      aria-expanded={workspace.ui.openPanel === 'filters'}
+                      aria-controls="filters-section"
+                      onClick={() =>
+                        update(['ui', 'openPanel'], workspace.ui.openPanel === 'filters' ? null : 'filters')
+                      }
+                    >
+                      <Filter size={14} />
+                      Filters {Object.keys(workspace.filters).length}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      aria-expanded={widgetChooserOpen}
+                      onClick={() => setWidgetChooserOpen((open) => !open)}
+                    >
+                      <Plus size={15} />
+                      Add widget
+                    </Button>
+                  </div>
+                </div>
 
-          <section className="widget-grid" id="dashboard-editor" aria-label="Dashboard widgets" tabIndex={-1}>
-            {workspace.dashboard.widgets.map((widget) => <WidgetCard key={widget.id} widget={widget} selected={workspace.ui.selectedWidgetId === widget.id} onSelect={() => update(['ui', 'selectedWidgetId'], widget.id)} onRemove={() => removeWidgetFromWorkspace(widget.id)} onUpdateConfig={(key, value) => updateWidgetConfig(doc, widget.id, key, value)} onUpdateChartPoint={(pointId, patch) => updateChartPoint(doc, widget.id, pointId, patch)} onAddChartPoint={() => addChartPoint(doc, widget.id)} onRemoveChartPoint={(pointId) => removeChartPoint(doc, widget.id, pointId)} onUpdateTableCell={(rowId, columnId, value) => updateTableCell(doc, widget.id, rowId, columnId, value)} onAddTableRow={() => addTableRow(doc, widget.id)} />)}
-            {workspace.dashboard.widgets.length === 0 && <div className="empty-widgets"><div className="empty-icon">▦</div><h3>Your dashboard is ready for ideas</h3><p>Add an editable metric, chart, or table to start this workspace.</p><button className="primary-button" type="button" onClick={() => setWidgetChooserOpen(true)}>＋ Choose a widget</button></div>}
-          </section>
+                {workspace.ui.openPanel === 'filters' && (
+                  <section className="filter-bar" id="filters-section">
+                    <div style={{ minWidth: 180, flex: 1 }}>
+                      <Select
+                        id="period-filter"
+                        label="Reporting period"
+                        value={workspace.filters.period ?? 'Last 30 days'}
+                        options={['Last 7 days', 'Last 30 days', 'This quarter', 'Year to date']}
+                        onChange={(val) => update(['filters', 'period'], val)}
+                      />
+                    </div>
+                    <div style={{ minWidth: 180, flex: 1 }}>
+                      <Select
+                        id="region-filter"
+                        label="Region"
+                        value={workspace.filters.region ?? 'All regions'}
+                        options={['All regions', 'North', 'South', 'East', 'West']}
+                        onChange={(val) => update(['filters', 'region'], val)}
+                      />
+                    </div>
+                  </section>
+                )}
 
+                <WidgetGrid
+                  widgets={workspace.dashboard.widgets}
+                  selectedWidgetId={workspace.ui.selectedWidgetId}
+                  pulsingWidgetId={pulsingWidgetId}
+                  onSelect={(id) => update(['ui', 'selectedWidgetId'], id)}
+                  onRemove={removeWidgetFromWorkspace}
+                  onOpenChooser={() => setWidgetChooserOpen(true)}
+                  onUpdateConfig={(widgetId, key, val) => updateWidgetConfig(doc, widgetId, key, val)}
+                  onUpdateChartPoint={(widgetId, pointId, patch) =>
+                    updateChartPoint(doc, widgetId, pointId, patch)
+                  }
+                  onAddChartPoint={(widgetId) => addChartPoint(doc, widgetId)}
+                  onRemoveChartPoint={(widgetId, pointId) => removeChartPoint(doc, widgetId, pointId)}
+                  onUpdateTableCell={(widgetId, rowId, columnId, val) =>
+                    updateTableCell(doc, widgetId, rowId, columnId, val)
+                  }
+                  onAddTableRow={(widgetId) => addTableRow(doc, widgetId)}
+                />
 
-          {widgetChooserOpen && <div className="modal-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget) setWidgetChooserOpen(false); }}><section className="widget-chooser" role="dialog" aria-modal="true" aria-labelledby="widget-chooser-title"><div className="chooser-heading"><div><span className="eyebrow">BUILD YOUR DASHBOARD</span><h2 id="widget-chooser-title">Choose a widget</h2><p>Every widget is editable and included in workspace sync.</p></div><button className="icon-button chooser-close" type="button" aria-label="Close widget chooser" onClick={() => setWidgetChooserOpen(false)}>×</button></div><div className="chooser-options"><button type="button" className="chooser-option" onClick={() => addWidgetToWorkspace('metric')}><span className="chooser-option-icon">↗</span><strong>Metric</strong><small>Track a number and its change</small></button><button type="button" className="chooser-option" onClick={() => addWidgetToWorkspace('chart')}><span className="chooser-option-icon">⌁</span><strong>Chart</strong><small>Edit labels and data points</small></button><button type="button" className="chooser-option" onClick={() => addWidgetToWorkspace('table')}><span className="chooser-option-icon">▤</span><strong>Table</strong><small>Build a small editable dataset</small></button></div><div className="chooser-footer"><span>Stored locally first, then synced when connected.</span><button className="quiet-button" type="button" onClick={() => setWidgetChooserOpen(false)}>Cancel</button></div></section></div>}
+                <NotesCard
+                  note={workspace.draft.note}
+                  noteText={noteText}
+                  noteBranchId={noteBranchId}
+                  mergeDraft={mergeDraft}
+                  temporaryCalculation={workspace.draft.temporaryCalculation}
+                  synced={session.synced}
+                  isOnline={browserOnline && session.connection === 'connected'}
+                  onEditNote={editNote}
+                  onChangeMergeDraft={setMergeDraft}
+                  onChooseBranch={chooseNoteBranch}
+                  onKeepBranch={keepNoteBranch}
+                  onResolveCombined={resolveConflict}
+                  onChangeCalculation={(val) => update(['draft', 'temporaryCalculation'], val)}
+                />
 
-          {selectedWidget && <section className="selected-widget-settings"><div><h3>Selected widget</h3><p>Editing is saved to this workspace and shared when connected.</p></div><span className="selected-widget-label">{String(selectedWidget.config.label ?? selectedWidget.kind)}</span></section>}
+                <Card>
+                  <TextField
+                    id="dashboard-title"
+                    label="Dashboard name"
+                    value={workspace.dashboard.title}
+                    maxLength={MAX_TITLE_LENGTH}
+                    required
+                    onChange={(val) => update(['dashboard', 'title'], val)}
+                  />
+                </Card>
+              </div>
 
-          <section className="workspace-tools" id="workspace-tools">
-            <div className="tool-card share-card"><div className="tool-heading"><span className="tool-icon share-icon">↗</span><div><h3>Continue on another device</h3><p>Join this exact workspace from your phone or another computer.</p></div></div><div className="share-row"><code>{shareUrl}</code><button className="quiet-button copy-button" type="button" onClick={() => void copyJoinLink()}>{copyMessage.startsWith('Workspace link copied') ? 'Copied!' : 'Copy link'}</button></div>{copyMessage && <p className="copy-feedback" role="status">{copyMessage}</p>}<div className="join-divider"><span>OR JOIN WITH A WORKSPACE ID</span></div><form className="join-form" onSubmit={joinWorkspace}><label className="sr-only" htmlFor="workspace-id">Workspace ID</label><input id="workspace-id" value={roomInput} onChange={(event) => setRoomInput(event.target.value)} maxLength={64} placeholder="e.g. my-dashboard" /><button className="quiet-button" type="submit">Open workspace</button></form></div>
-            <div className="tool-card progress-card"><div className="tool-heading"><span className="tool-icon progress-icon">◷</span><div><h3>Your workflow</h3><p>Progress is shared with this workspace.</p></div></div><div className="workflow-steps">{stages.map((stage, index) => { const isDone = workflowIndex === stages.length - 1 || index < workflowIndex; const isCurrent = index === workflowIndex && workflowIndex !== stages.length - 1; return <button type="button" key={stage} aria-current={workspace.workflow.stage === stage ? 'step' : undefined} aria-label={`Set workflow stage to ${stage}`} className={`workflow-step ${isCurrent ? 'current' : isDone ? 'done' : ''}`} onClick={() => moveStage(stage)}><span className="step-marker">{isDone ? '✓' : index + 1}</span><span>{stage === 'design' ? 'Design' : stage === 'review' ? 'Review' : 'Complete'}</span></button>; })}</div></div>
-          </section>
+              <aside className="workspace-side-col">
+                <DeviceShare
+                  shareUrl={shareUrl}
+                  roomInput={roomInput}
+                  copied={copyMessage.startsWith('Workspace link copied')}
+                  copyMessage={copyMessage}
+                  onChangeRoomInput={setRoomInput}
+                  onCopyLink={() => void copyJoinLink()}
+                  onJoinWorkspace={joinWorkspace}
+                />
 
-          <section className="notes-section" id="working-notes">
-            <div className="notes-heading"><div><h2>Working notes</h2><p>Each device keeps its own draft while offline. Competing drafts are never silently discarded.</p></div><span className="note-branch-badge"><span className="tiny-dot" />{noteBranchId ? 'This device draft' : 'Choose or create a draft'}</span></div>
-            {workspace.draft.note.hasConflict && <section className="note-conflict-panel" id="note-conflict" tabIndex={-1} aria-labelledby="note-conflict-title"><div className="conflict-intro"><span className="conflict-icon">!</span><div><h3 id="note-conflict-title">Two offline drafts need your decision</h3><p>Both versions were preserved. Choose one to keep, or combine/edit them below.</p></div></div><div className="note-version-grid">{workspace.draft.note.versions.filter((version) => workspace.draft.note.currentVersionIds.includes(version.id)).map((version, index) => <article className="note-version-card" key={version.id}><div className="note-version-heading"><strong>Draft {index + 1}</strong><span>{version.authorLabel}</span></div><p>{new Date(version.createdAt).toLocaleString()}</p><blockquote>{version.text || 'This draft is empty.'}</blockquote><div className="note-version-actions"><button className="quiet-button" type="button" onClick={() => chooseNoteBranch(version.id)}>Preview / edit</button><button className="primary-button" type="button" onClick={() => keepNoteBranch(version.id)}>Keep this draft</button></div></article>)}</div><label className="merge-label" htmlFor="combined-note">Combined resolution <span>Edit the combined result before saving.</span></label><textarea id="combined-note" className="notes-input merge-input" maxLength={MAX_NOTE_LENGTH} value={mergeDraft} onChange={(event) => setMergeDraft(event.target.value)} /><button className="primary-button resolve-button" type="button" onClick={() => resolveConflict(mergeDraft)}>Save combined note</button></section>}
-            {!workspace.draft.note.hasConflict && <>
-              <div className="notes-branch-context">Editing <strong>{workspace.draft.note.versions.find((version) => version.id === noteBranchId)?.authorLabel ?? 'this device'}’s draft</strong>. Text changes synchronize with other devices using the same draft branch.</div>
-              <textarea id="notes-input" className="notes-input" aria-label="Your note draft" maxLength={MAX_NOTE_LENGTH} value={noteText} onChange={(event) => editNote(event.target.value)} placeholder="Jot down an idea, a reminder, or the next thing you want to try…" />
-              <div className="notes-footer"><span><span className="tiny-dot" /> Draft is stored in this workspace</span><span>{noteText.length}/{MAX_NOTE_LENGTH}</span></div>
-            </>}
-            <div className="calculation-row"><label htmlFor="calculation-input">Temporary calculation</label><input id="calculation-input" maxLength={MAX_CALCULATION_LENGTH} value={workspace.draft.temporaryCalculation} onChange={(event) => update(['draft', 'temporaryCalculation'], event.target.value)} placeholder="e.g. 24,300 × 1.18" /><span>Also syncs as you work</span></div>
-          </section>
+                <ActivityTimeline events={events} />
+              </aside>
+            </div>
 
-          <section className="settings-row"><label htmlFor="dashboard-title">Dashboard name</label><input id="dashboard-title" value={workspace.dashboard.title} maxLength={MAX_TITLE_LENGTH} onChange={(event) => update(['dashboard', 'title'], event.target.value)} /></section>
-          <footer className="page-footer" id="sync-status"><span>StateSync <span className="footer-separator">·</span> Work, uninterrupted.</span><span>Device-local save · Live WebSocket relay · No server backup</span></footer>
-        </div>
-        <div className="bottom-status"><StatusBar localReady={session.localReady} connection={session.connection} synced={session.synced} /><a className="bottom-help" aria-label="Read sync limitations" href="#sync-status" title="Read local storage and sync-server limitations">ⓘ</a></div>
-      </main>
-    </div>
+            <footer
+              id="sync-status"
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                fontSize: 12,
+                color: 'var(--text-muted)',
+                borderTop: '1px solid var(--border-subtle)',
+                paddingTop: 16,
+              }}
+            >
+              <span>StateSync · Work, uninterrupted.</span>
+              <span>Device-local IndexedDB · Live Yjs WebSocket relay · Memory-only server</span>
+            </footer>
+          </div>
+
+          <div className="bottom-status">
+            <StatusBar localReady={session.localReady} connection={session.connection} synced={session.synced} />
+          </div>
+        </main>
+
+        {widgetChooserOpen && (
+          <div
+            className="modal-backdrop"
+            role="presentation"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) setWidgetChooserOpen(false);
+            }}
+          >
+            <section className="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="widget-chooser-title">
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+                <div>
+                  <div className="resume-kicker">Build your dashboard</div>
+                  <h2 id="widget-chooser-title" style={{ margin: 0, fontSize: 18 }}>
+                    Choose a widget
+                  </h2>
+                  <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--text-muted)' }}>
+                    Every widget is editable and included in workspace sync.
+                  </p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Close widget chooser"
+                  onClick={() => setWidgetChooserOpen(false)}
+                >
+                  <X size={16} />
+                </Button>
+              </div>
+
+              <div className="chooser-options">
+                <button type="button" className="chooser-option" onClick={() => addWidgetToWorkspace('metric')}>
+                  <TrendingUp size={18} style={{ color: 'var(--accent)' }} />
+                  <strong>Metric</strong>
+                  <small style={{ color: 'var(--text-muted)' }}>Track a number and its change</small>
+                </button>
+                <button type="button" className="chooser-option" onClick={() => addWidgetToWorkspace('chart')}>
+                  <BarChart3 size={18} style={{ color: 'var(--accent)' }} />
+                  <strong>Chart</strong>
+                  <small style={{ color: 'var(--text-muted)' }}>Edit labels and data points</small>
+                </button>
+                <button type="button" className="chooser-option" onClick={() => addWidgetToWorkspace('table')}>
+                  <Table2 size={18} style={{ color: 'var(--accent)' }} />
+                  <strong>Table</strong>
+                  <small style={{ color: 'var(--text-muted)' }}>Build a small editable dataset</small>
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <Button variant="secondary" onClick={() => setWidgetChooserOpen(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        <ToastStack
+          toasts={toasts}
+          onDismiss={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
+        />
+      </div>
+    </MotionConfig>
   );
 }
