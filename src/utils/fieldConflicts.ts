@@ -11,6 +11,7 @@ export interface FieldVersion {
   authorLabel: string;
   deviceId: string;
   createdAt: number;
+  epoch?: number;
 }
 
 export interface FieldConflict {
@@ -51,6 +52,7 @@ function readAllFieldVersions(doc: Y.Doc): FieldVersion[] {
     const authorLabel = raw.get('authorLabel');
     const deviceId = raw.get('deviceId');
     const createdAt = raw.get('createdAt');
+    const epoch = raw.get('epoch');
 
     if (
       typeof id === 'string' &&
@@ -71,6 +73,7 @@ function readAllFieldVersions(doc: Y.Doc): FieldVersion[] {
         authorLabel,
         deviceId,
         createdAt,
+        epoch: typeof epoch === 'number' ? epoch : undefined,
       });
     }
   }
@@ -91,6 +94,7 @@ function writeFieldVersion(doc: Y.Doc, version: FieldVersion): void {
     entry.set('authorLabel', version.authorLabel);
     entry.set('deviceId', version.deviceId);
     entry.set('createdAt', version.createdAt);
+    if (version.epoch !== undefined) entry.set('epoch', version.epoch);
   }, 'field-version-write');
 }
 
@@ -108,14 +112,15 @@ export function recordFieldEdit(
   fieldKey: string,
   fieldLabel: string,
   value: string,
+  currentEpoch = 0,
 ): void {
   const { deviceId, authorLabel } = getDeviceIdentity();
   const all = readAllFieldVersions(doc).filter((v) => v.fieldKey === fieldKey);
   const parentSet = new Set(all.flatMap((v) => v.parentIds));
   const leaves = all.filter((v) => !parentSet.has(v.id));
 
-  // If there is a single leaf and it belongs to this same device, update it in place
-  if (leaves.length === 1 && leaves[0].deviceId === deviceId) {
+  // Only update in-place if this device created the sole leaf in the SAME edit epoch
+  if (leaves.length === 1 && leaves[0].deviceId === deviceId && leaves[0].epoch === currentEpoch) {
     const root = doc.getMap<unknown>(FIELD_VERSIONS_KEY);
     const entry = root.get(leaves[0].id);
     if (entry instanceof Y.Map) {
@@ -154,6 +159,7 @@ export function recordFieldEdit(
     authorLabel,
     deviceId,
     createdAt: Date.now(),
+    epoch: currentEpoch,
   };
   writeFieldVersion(doc, version);
 }

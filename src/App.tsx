@@ -90,6 +90,7 @@ export default function App() {
   const session = useWorkspace(workspaceId);
   const { workspace, doc } = session;
   const prevConnectionRef = useRef(session.connection);
+  const editEpochRef = useRef(0);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
@@ -180,6 +181,10 @@ export default function App() {
   }, [logEvent, pushToast]);
 
   useEffect(() => {
+    editEpochRef.current += 1;
+  }, [workspaceId, session.connection, session.simulatedOffline, browserOnline]);
+
+  useEffect(() => {
     if (prevConnectionRef.current === 'disconnected' && session.connection === 'connected') {
       logEvent('Reconnected to sync server');
       pushToast('ok', 'Reconnected & synced');
@@ -240,7 +245,7 @@ export default function App() {
       setLocalError(null);
       updateWorkspaceField(doc, path, value);
       if (fieldLabel && (typeof value === 'string' || typeof value === 'number')) {
-        recordFieldEdit(doc, `path:${path.join('.')}`, fieldLabel, String(value));
+        recordFieldEdit(doc, `path:${path.join('.')}`, fieldLabel, String(value), editEpochRef.current);
       }
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Could not update workspace.');
@@ -269,6 +274,7 @@ export default function App() {
         updateTableCell(doc, widgetId, rowId, columnId, chosenValue);
       }
       resolveFieldConflict(doc, fieldKey, fieldLabel, chosenValue);
+      editEpochRef.current += 1;
       logEvent(`Resolved conflict on ${fieldLabel}`, chosenValue);
       pushToast('ok', `Resolved ${fieldLabel}`);
     } catch (error) {
@@ -678,17 +684,17 @@ export default function App() {
                     updateWidgetConfig(doc, widgetId, key, val);
                     const w = workspace.dashboard.widgets.find((item) => item.id === widgetId);
                     const wName = String(w?.config.label ?? widgetId);
-                    recordFieldEdit(doc, `widget-config:${widgetId}:${key}`, `${wName} (${key})`, String(val));
+                    recordFieldEdit(doc, `widget-config:${widgetId}:${key}`, `${wName} (${key})`, String(val), editEpochRef.current);
                   }}
                   onUpdateChartPoint={(widgetId, pointId, patch) => {
                     updateChartPoint(doc, widgetId, pointId, patch);
                     const w = workspace.dashboard.widgets.find((item) => item.id === widgetId);
                     const wName = String(w?.config.label ?? widgetId);
                     if (patch.label !== undefined) {
-                      recordFieldEdit(doc, `chart-point:${widgetId}:${pointId}:label`, `${wName} point label`, patch.label);
+                      recordFieldEdit(doc, `chart-point:${widgetId}:${pointId}:label`, `${wName} point label`, patch.label, editEpochRef.current);
                     }
                     if (patch.value !== undefined) {
-                      recordFieldEdit(doc, `chart-point:${widgetId}:${pointId}:value`, `${wName} point value`, String(patch.value));
+                      recordFieldEdit(doc, `chart-point:${widgetId}:${pointId}:value`, `${wName} point value`, String(patch.value), editEpochRef.current);
                     }
                   }}
                   onAddChartPoint={(widgetId) => addChartPoint(doc, widgetId)}
@@ -697,7 +703,7 @@ export default function App() {
                     updateTableCell(doc, widgetId, rowId, columnId, val);
                     const w = workspace.dashboard.widgets.find((item) => item.id === widgetId);
                     const wName = String(w?.config.label ?? widgetId);
-                    recordFieldEdit(doc, `table-cell:${widgetId}:${rowId}:${columnId}`, `${wName} (${columnId})`, val);
+                    recordFieldEdit(doc, `table-cell:${widgetId}:${rowId}:${columnId}`, `${wName} (${columnId})`, val, editEpochRef.current);
                   }}
                   onAddTableRow={(widgetId) => addTableRow(doc, widgetId)}
                 />

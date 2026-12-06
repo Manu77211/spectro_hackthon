@@ -31,8 +31,10 @@ const dbReady: Promise<void> = pool
         `CREATE TABLE IF NOT EXISTS statesync_rooms (
           workspace_id TEXT PRIMARY KEY,
           state BYTEA NOT NULL,
+          summary JSONB,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )`,
+        );
+        ALTER TABLE statesync_rooms ADD COLUMN IF NOT EXISTS summary JSONB;`,
       )
       .then(() => {
         console.log('Postgres persistence enabled (statesync_rooms table ready).');
@@ -63,17 +65,40 @@ function awarenessMessage(room: Room, clients = [...room.awareness.getStates().k
   return encoding.toUint8Array(encoder);
 }
 
+function extractRoomSummary(doc: Y.Doc, bytes: number): Record<string, unknown> {
+  try {
+    const data = doc.getMap('workspace-v1').get('data');
+    if (data instanceof Y.Map) {
+      const dashboard = data.get('dashboard');
+      const workflow = data.get('workflow');
+      const title = dashboard instanceof Y.Map ? dashboard.get('title') : undefined;
+      const widgets = dashboard instanceof Y.Map ? dashboard.get('widgets') : undefined;
+      const stage = workflow instanceof Y.Map ? workflow.get('stage') : undefined;
+      return {
+        title: typeof title === 'string' ? title : null,
+        stage: typeof stage === 'string' ? stage : null,
+        widgetCount: widgets instanceof Y.Array ? widgets.length : 0,
+        bytes,
+      };
+    }
+  } catch {
+    /* ignore summary extraction errors */
+  }
+  return { bytes };
+}
+
 async function saveRoomToDb(name: string, doc: Y.Doc): Promise<void> {
   if (!pool) return;
   try {
     await dbReady;
     const state = Buffer.from(Y.encodeStateAsUpdate(doc));
+    const summary = JSON.stringify(extractRoomSummary(doc, state.length));
     await pool.query(
-      `INSERT INTO statesync_rooms (workspace_id, state, updated_at)
-       VALUES ($1, $2, NOW())
+      `INSERT INTO statesync_rooms (workspace_id, state, summary, updated_at)
+       VALUES ($1, $2, $3::jsonb, NOW())
        ON CONFLICT (workspace_id)
-       DO UPDATE SET state = EXCLUDED.state, updated_at = NOW()`,
-      [name, state],
+       DO UPDATE SET state = EXCLUDED.state, summary = EXCLUDED.summary, updated_at = NOW()`,
+      [name, state, summary],
     );
   } catch (error) {
     console.warn(`Failed to persist room "${name}":`, error instanceof Error ? error.message : error);
