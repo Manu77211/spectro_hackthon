@@ -11,6 +11,8 @@ interface TopBarProps {
   synced: boolean;
   hasConflict: boolean;
   browserOnline: boolean;
+  simulatedOffline?: boolean;
+  onToggleSimulatedOffline?: () => void;
   deviceLabels: string[];
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
@@ -27,12 +29,14 @@ export function TopBar({
   synced,
   hasConflict,
   browserOnline,
+  simulatedOffline = false,
+  onToggleSimulatedOffline,
   deviceLabels,
   theme,
   onToggleTheme,
   onConflictClick,
 }: TopBarProps) {
-  const effectiveOnline = browserOnline && connection === 'connected';
+  const effectiveOnline = browserOnline && !simulatedOffline && connection === 'connected';
 
   let statusTone: 'ok' | 'warn' | 'err' | 'info' = 'info';
   let statusText = 'Syncing…';
@@ -42,7 +46,7 @@ export function TopBar({
     statusTone = 'warn';
     statusText = 'Conflict needs review';
     StatusIcon = AlertTriangle;
-  } else if (!browserOnline || connection === 'disconnected') {
+  } else if (simulatedOffline || !browserOnline || connection === 'disconnected') {
     statusTone = 'warn';
     statusText = localReady ? 'Offline – saved on this device' : 'Offline';
     StatusIcon = WifiOff;
@@ -102,10 +106,22 @@ export function TopBar({
           )}
         </div>
 
-        <Badge tone={browserOnline ? 'neutral' : 'warn'} className="network-badge">
-          {browserOnline ? <Wifi size={12} /> : <WifiOff size={12} />}
-          {browserOnline ? 'Browser online' : 'Browser offline'}
-        </Badge>
+        {onToggleSimulatedOffline ? (
+          <Button
+            variant={simulatedOffline ? 'danger' : 'secondary'}
+            size="sm"
+            onClick={onToggleSimulatedOffline}
+            title="Disconnect or reconnect WebSocket sync to demo offline edits"
+          >
+            {simulatedOffline ? <WifiOff size={13} /> : <Wifi size={13} />}
+            {simulatedOffline ? 'Go online' : 'Simulate offline'}
+          </Button>
+        ) : (
+          <Badge tone={browserOnline ? 'neutral' : 'warn'} className="network-badge">
+            {browserOnline ? <Wifi size={12} /> : <WifiOff size={12} />}
+            {browserOnline ? 'Browser online' : 'Browser offline'}
+          </Badge>
+        )}
 
         <Button
           variant="ghost"

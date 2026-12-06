@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: statesync-sync-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm run server
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false

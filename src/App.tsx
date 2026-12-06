@@ -5,12 +5,15 @@ import {
   Info,
   LayoutDashboard,
   Plus,
+  Redo2,
   StickyNote,
   Table2,
   TrendingUp,
+  Undo2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as Y from 'yjs';
 import { ActivityTimeline, type ActivityEvent } from './components/ActivityTimeline';
 import { DeviceShare } from './components/DeviceShare';
 import { FieldConflictBanner } from './components/FieldConflictBanner';
@@ -87,15 +90,52 @@ export default function App() {
   const session = useWorkspace(workspaceId);
   const { workspace, doc } = session;
   const prevConnectionRef = useRef(session.connection);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+
+  const undoManager = useMemo(() => {
+    const scope = doc.getMap('workspace-v1');
+    return new Y.UndoManager(scope, {
+      trackedOrigins: new Set([
+        'workspace-edit',
+        'widget-edit',
+        'chart-point-edit',
+        'table-cell-edit',
+        'add-widget',
+        'remove-widget',
+        'add-chart-point',
+        'remove-chart-point',
+        'add-table-row',
+      ]),
+    });
+  }, [doc]);
 
   useEffect(() => {
-    const syncConflicts = () => setFieldConflicts(readFieldConflicts(doc));
+    const syncUndoState = () => {
+      setCanUndo(undoManager.undoStack.length > 0);
+      setCanRedo(undoManager.redoStack.length > 0);
+    };
+    syncUndoState();
+    undoManager.on('stack-item-added', syncUndoState);
+    undoManager.on('stack-item-popped', syncUndoState);
+    return () => {
+      undoManager.off('stack-item-added', syncUndoState);
+      undoManager.off('stack-item-popped', syncUndoState);
+      undoManager.destroy();
+    };
+  }, [undoManager]);
+
+  useEffect(() => {
+    const syncConflicts = () => {
+      const next = readFieldConflicts(doc);
+      setFieldConflicts((prev) => (prev.length === 0 && next.length === 0 ? prev : next));
+    };
     syncConflicts();
     doc.on('update', syncConflicts);
     return () => {
       doc.off('update', syncConflicts);
     };
-  }, [doc, workspace]);
+  }, [doc]);
 
   const pushToast = useCallback((tone: ToastMessage['tone'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -375,6 +415,9 @@ export default function App() {
     } catch {
       /* ignore */
     }
+    for (const peer of session.awarenessPeers ?? []) {
+      labels.add(peer.label);
+    }
     if (workspace) {
       for (const version of workspace.draft.note.versions) {
         if (version.authorLabel && version.authorLabel !== 'Starting note') {
@@ -384,7 +427,7 @@ export default function App() {
     }
     if (labels.size === 0) labels.add('This device');
     return [...labels];
-  }, [workspace]);
+  }, [workspace, session.awarenessPeers]);
 
   if (session.error && !session.localReady) {
     return (
@@ -503,6 +546,8 @@ export default function App() {
             synced={session.synced}
             hasConflict={hasAnyConflict}
             browserOnline={browserOnline}
+            simulatedOffline={session.simulatedOffline}
+            onToggleSimulatedOffline={session.toggleSimulatedOffline}
             deviceLabels={deviceLabels}
             theme={theme}
             onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
@@ -555,6 +600,26 @@ export default function App() {
 
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={!canUndo}
+                      aria-label="Undo last local change"
+                      title="Undo"
+                      onClick={() => undoManager.undo()}
+                    >
+                      <Undo2 size={14} />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={!canRedo}
+                      aria-label="Redo local change"
+                      title="Redo"
+                      onClick={() => undoManager.redo()}
+                    >
+                      <Redo2 size={14} />
+                    </Button>
+                    <Button
                       variant="secondary"
                       aria-expanded={workspace.ui.openPanel === 'filters'}
                       aria-controls="filters-section"
@@ -603,7 +668,10 @@ export default function App() {
                   widgets={workspace.dashboard.widgets}
                   selectedWidgetId={workspace.ui.selectedWidgetId}
                   pulsingWidgetId={pulsingWidgetId}
-                  onSelect={(id) => update(['ui', 'selectedWidgetId'], id)}
+                  onSelect={(id) => {
+                    update(['ui', 'selectedWidgetId'], id);
+                    session.setLocalAwareness?.(id);
+                  }}
                   onRemove={removeWidgetFromWorkspace}
                   onOpenChooser={() => setWidgetChooserOpen(true)}
                   onUpdateConfig={(widgetId, key, val) => {
