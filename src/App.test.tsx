@@ -58,11 +58,12 @@ describe('StateSync dashboard controls', () => {
   it('adds, selects, edits, and removes widgets without leaving an invalid selection', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: /add widget/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Metric.*Track a number/ }));
     await waitFor(() => expect(state().dashboard.widgets).toHaveLength(4));
     const added = state().dashboard.widgets.find((widget) => widget.config.label === 'New metric')!;
     expect(state().ui.selectedWidgetId).toBe(added.id);
 
-    fireEvent.change(screen.getByLabelText('Widget title'), { target: { value: 'Demo metric' } });
+    fireEvent.change(screen.getByLabelText('New metric metric name'), { target: { value: 'Demo metric' } });
     expect(state().dashboard.widgets.find((widget) => widget.id === added.id)?.config.label).toBe('Demo metric');
     fireEvent.click(screen.getByRole('button', { name: 'Remove Demo metric' }));
     await waitFor(() => expect(state().dashboard.widgets).toHaveLength(3));
@@ -75,11 +76,11 @@ describe('StateSync dashboard controls', () => {
     fireEvent.click(screen.getByRole('button', { name: /filters 2/i }));
     fireEvent.change(screen.getByLabelText('Region'), { target: { value: 'North' } });
     fireEvent.click(screen.getByRole('button', { name: 'Set workflow stage to review' }));
-    fireEvent.change(screen.getByLabelText('Unfinished working notes'), { target: { value: 'Review the mobile layout' } });
+    fireEvent.change(screen.getByLabelText('Your note draft'), { target: { value: 'Review the mobile layout' } });
 
     expect(state().filters.region).toBe('North');
     expect(state().workflow.stage).toBe('review');
-    expect(state().draft.note).toBe('Review the mobile layout');
+    expect(state().draft.note.versions.some((version) => version.text === 'Review the mobile layout')).toBe(true);
   });
 
   it('copies the current workspace join URL, not a stale address', async () => {

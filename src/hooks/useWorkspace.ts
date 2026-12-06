@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import * as Y from 'yjs';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import { WebsocketProvider } from 'y-websocket';
-import { initializeWorkspace, isUnsupportedDocument, readWorkspace } from '../model/workspace';
+import { initializeWorkspace, isUnsupportedDocument, migrateWorkspaceDocument, readWorkspace, updateDeviceNoteDraft } from '../model/workspace';
 import { isValidWorkspaceId, type WorkspaceState } from '../model/schema';
 
 export type ConnectionState = 'connecting' | 'connected' | 'disconnected';
@@ -60,6 +60,7 @@ export function useWorkspace(workspaceId: string): WorkspaceSession {
     const provider = new WebsocketProvider(syncServerUrl(), workspaceId, doc, { maxBackoffTime: 5000 });
     const onDocumentUpdate = () => {
       if (!active || !persistence.synced) return;
+      migrateWorkspaceDocument(doc, workspaceId);
       if (isUnsupportedDocument(doc, workspaceId)) {
         setError('This workspace has an unsupported or invalid saved format. Its contents were not replaced.');
         setWorkspace(null);
@@ -89,10 +90,20 @@ export function useWorkspace(workspaceId: string): WorkspaceSession {
       if (!active) return;
       localReadyForEdits = true;
       setLocalReady(true);
+      migrateWorkspaceDocument(doc, workspaceId);
       if (isUnsupportedDocument(doc, workspaceId)) {
         setError('This workspace has an unsupported or invalid saved format. Its contents were not replaced.');
         return;
       }
+      try {
+        const note = readWorkspace(doc, workspaceId)?.draft.note;
+        const storageKey = `statesync:${workspaceId}:note-branch`;
+        const branchId = sessionStorage.getItem(storageKey);
+        if (note && !note.versions.some((version) => version.id === branchId) && note.currentVersionIds.length > 0) {
+          const currentText = note.versions.find((version) => version.id === note.currentVersionIds[0])?.text ?? '';
+          updateDeviceNoteDraft(doc, workspaceId, null, note.currentVersionIds[0], currentText);
+        }
+      } catch { /* If session storage is disabled, leave the shared note untouched. */ }
       const restored = readWorkspace(doc, workspaceId);
       if (restored) setWorkspace(restored);
       else initializeEmptyWorkspace();

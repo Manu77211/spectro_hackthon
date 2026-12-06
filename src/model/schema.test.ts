@@ -5,12 +5,13 @@ describe('workspace schema', () => {
   it('accepts a valid default workspace for its room', () => {
     const state = createDefaultWorkspace('demo-room');
     expect(validateWorkspace(state, 'demo-room')).toBe(true);
+    expect(validateWorkspace({ ...state, schemaVersion: 3 }, 'demo-room')).toBe(false);
   });
 
   it('rejects a workspace id mismatch and an unsupported schema version', () => {
     const state = createDefaultWorkspace('demo-room');
     expect(validateWorkspace(state, 'other-room')).toBe(false);
-    expect(validateWorkspace({ ...state, schemaVersion: 2 }, 'demo-room')).toBe(false);
+    expect(validateWorkspace({ ...state, schemaVersion: 1 }, 'demo-room')).toBe(false);
   });
 
   it('rejects duplicate widgets and invalid dimensions', () => {
@@ -29,7 +30,7 @@ describe('workspace schema', () => {
     expect(validateWorkspace(selection, 'demo-room')).toBe(false);
 
     const draft = createDefaultWorkspace('demo-room');
-    draft.draft.note = 'x'.repeat(2_001);
+    draft.draft.note.versions[0].text = 'x'.repeat(2_001);
     expect(validateWorkspace(draft, 'demo-room')).toBe(false);
   });
 });

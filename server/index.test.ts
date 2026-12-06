@@ -7,7 +7,7 @@ import { WebsocketProvider } from 'y-websocket';
 import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
 import * as syncProtocol from 'y-protocols/sync';
-import { initializeWorkspace, readWorkspace, updateWorkspaceField } from '../src/model/workspace';
+import { initializeWorkspace, readWorkspace, updateDeviceNoteDraft, updateWorkspaceField } from '../src/model/workspace';
 
 const port = 13_400 + Math.floor(Math.random() * 500);
 let serverProcess: ChildProcess;
@@ -64,8 +64,9 @@ describe('Yjs WebSocket sync server', () => {
         provider.ws?.send(encoding.toUint8Array(encoder));
       }
       await waitFor(() => Boolean(readWorkspace(docB, 'server-test')), 12_000);
-      updateWorkspaceField(docA, ['draft', 'note'], 'Edited from client A');
-      await waitFor(() => readWorkspace(docB, 'server-test')?.draft.note === 'Edited from client A', 12_000);
+      const baseNoteId = readWorkspace(docA, 'server-test')!.draft.note.currentVersionIds[0];
+      updateDeviceNoteDraft(docA, 'server-test', null, baseNoteId, 'Edited from client A');
+      await waitFor(() => readWorkspace(docB, 'server-test')?.draft.note.versions.some((version) => version.text === 'Edited from client A'), 12_000);
       updateWorkspaceField(docB, ['filters', 'region'], 'North');
       await waitFor(() => readWorkspace(docA, 'server-test')?.filters.region === 'North', 12_000);
       expect(readWorkspace(docA, 'server-test')).toEqual(readWorkspace(docB, 'server-test'));
@@ -89,12 +90,13 @@ describe('Yjs WebSocket sync server', () => {
 
       providerA.disconnect();
       await waitFor(() => !providerA.wsconnected);
-      updateWorkspaceField(docA, ['draft', 'note'], 'Changed while disconnected');
+      const baseNoteId = readWorkspace(docA, 'reconnect-test')!.draft.note.currentVersionIds[0];
+      updateDeviceNoteDraft(docA, 'reconnect-test', null, baseNoteId, 'Changed while disconnected');
       updateWorkspaceField(docB, ['filters', 'region'], 'South');
-      expect(readWorkspace(docB, 'reconnect-test')?.draft.note).not.toBe('Changed while disconnected');
+      expect(readWorkspace(docB, 'reconnect-test')?.draft.note.versions.some((version) => version.text === 'Changed while disconnected')).toBe(false);
 
       providerA.connect();
-      await waitFor(() => providerA.wsconnected && readWorkspace(docB, 'reconnect-test')?.draft.note === 'Changed while disconnected', 12_000);
+      await waitFor(() => providerA.wsconnected && readWorkspace(docB, 'reconnect-test')?.draft.note.versions.some((version) => version.text === 'Changed while disconnected'), 12_000);
       await waitFor(() => readWorkspace(docA, 'reconnect-test')?.filters.region === 'South', 12_000);
       expect(readWorkspace(docA, 'reconnect-test')).toEqual(readWorkspace(docB, 'reconnect-test'));
     } finally {
