@@ -1,72 +1,64 @@
 # Architecture
 
-## Goals and boundaries
+## System Overview
 
-Build a demonstrable dashboard workspace whose **operational state** survives browser reloads and connectivity loss, synchronizes between two separate devices, and converges after concurrent edits. Keep the application deliberately small: one workspace/editor, a bounded state model, and visible connection/persistence/sync status.
-
-The implementation has a reachable WebSocket network service, with the limitations below. Browser-local persistence alone is not cross-device sync.
-
-## Components
+StateSync Web is an **offline-first, CRDT-backed workspace platform** designed to capture and restore complete operational state across devices, reloads, and network interruptions.
 
 ```text
-Device A browser                         Device B browser
-React UI                                 React UI
-  |                                        |
-Y.Doc (shared workspace)                Y.Doc (same workspace ID)
-  |                                        |
-y-indexeddb (local replica)             y-indexeddb (local replica)
-  |                                        |
-y-websocket provider <---- WebSocket ----> y-websocket provider
-                           |
-                 Node.js Yjs WebSocket server
+Device A (Laptop)                          Device B (Phone / Tablet)
+  React UI                                   React UI
+     │                                          │
+     ├──► Y.Doc (workspace-v1 + field-versions-v1)
+     │       ├── y-indexeddb (local persistence)
+     │       └── y-websocket provider ◄─────── WebSocket (port 1234) ───────► y-websocket provider
+                                                      │
+                                         Node.js Yjs Relay Server
 ```
 
-### Browser application
+---
 
-- React renders the editor from Yjs state; collaborative operational fields live in the document, not only in transient component state.
-- A Yjs document represents one workspace. A validated workspace identifier selects the room/document.
-- `y-indexeddb` persists updates separately in each browser profile, enabling local reload recovery and offline edits.
-- `y-websocket` exchanges Yjs updates and awareness/status information with the server when connected.
-- UI status should distinguish **local persistence available/initializing**, **WebSocket connected/disconnected**, and **local unsynced work if measurable**. Do not equate server connection with durable server storage.
+## Data & Synchronization Layers
 
-### Sync server
+### 1. Shared Yjs Document (`Y.Doc`)
+Each workspace room maps to a single `Y.Doc` containing two top-level shared maps:
+- **`workspace-v1`**: Holds the validated schema-v2 workspace state (`dashboard`, `ui`, `filters`, `draft.temporaryCalculation`, `workflow.stage`) plus branching `note-version:<id>` entries for **Working notes**.
+- **`field-versions-v1`**: Holds a per-field version DAG (`FieldVersion` entries keyed by version ID with `parentIds`, `fieldKey`, `fieldLabel`, `value`, `authorLabel`, `deviceId`, and `createdAt`).
 
-- A small Node.js process hosts a Yjs-compatible WebSocket endpoint; both clients join the same room using the same workspace ID.
-- The implemented Node.js server relays Yjs updates and awareness data between connected clients. Room state is held in memory: a server restart may erase server-held room state. Each previously visited device can still have its own IndexedDB copy.
-- If time allows and deployment is needed, add server persistence only as a separately tested milestone. Document the selected persistence mechanism and its failure/recovery behavior before claiming durable central storage.
-- The baseline demo is not an authenticated, production-secure multi-tenant service. Do not store sensitive data. Random/unpredictable workspace IDs reduce accidental discovery but are not authorization. Avoid exposing the server publicly without appropriate access controls.
+### 2. Local Persistence (`y-indexeddb`)
+- Every browser profile persists its `Y.Doc` updates under `statesync:<workspaceId>:v1`.
+- On page load, rendering of the editor is gated until `persistence.synced` fires, preventing blank defaults from overwriting restored local state.
 
-## Data flow
+### 3. Live Network Relay (`y-websocket` + `server/index.ts`)
+- When connected, `WebsocketProvider` exchanges incremental Yjs state vectors and updates with peers in the same room.
+- Disjoint edits (e.g., editing a widget on Device A while changing workflow stage on Device B) converge automatically without conflict.
 
-1. On load, create/open the Yjs document, initialize the IndexedDB provider and attach observers that render document changes.
-2. Once local IndexedDB hydration completes, restore the local workspace. Show an initializing status before calling it ready.
-3. Connect the WebSocket provider to the configured sync server and join the workspace room. The provider exchanges document updates with the server and other peers.
-4. User edits update shared Yjs types. The local provider persists updates; the network provider sends them when possible.
-5. When offline, local editing and persistence continue. Network delivery pauses; reconnection exchanges updates so Yjs replicas converge.
-6. Concurrent updates are merged according to Yjs semantics. Render the resulting state and expose connection/sync status. Yjs convergence does not itself provide a human-readable conflict history, causal explanation, or “last writer” attribution.
+---
 
-## Conflict handling
+## Conflict Detection & Resolution Mechanics
 
-Use Yjs rather than implementing a custom CRDT. Yjs guarantees consistent merged document state when replicas exchange updates; the exact winner for concurrent writes to a shared scalar should not be presented as a meaningful business-level last-writer-wins policy. The demo should demonstrate concurrent edits and convergence, and explain that the final shared value is the CRDT-resolved value. If a visible conflict notice is added, it must only claim what the implementation can detect (for example, an observed concurrent value change), not invent device attribution or a conflict history.
+Standard Yjs `Y.Map.set()` operations resolve concurrent writes to the same scalar key deterministically (by `doc.clientID`), which would silently discard one device's offline edit. StateSync solves this in two layers:
 
-## Offline and persistence guarantees
+1. **Working Notes Branching DAG (`src/model/workspace.ts`):**
+   - Each device edits its own `note-version:<id>` branch (`Y.Text`) referencing `parentIds`.
+   - When two devices edit notes offline and reconnect, `noteLeaves()` detects `> 1` leaf versions (`hasConflict = true`).
+   - `ConflictPanel` displays both drafts side-by-side with word-level diff highlighting and offers **Keep mine**, **Keep theirs**, or **Save combined note** (which creates a merge node whose `parentIds` point to both leaves, converging both devices onto the single resolved branch).
 
-| Situation | Planned behavior | Limit |
-|---|---|---|
-| Reload same browser profile | Restore from IndexedDB after provider hydration | Clearing site data or browser storage eviction removes the local copy. |
-| Device offline | Continue editing; persist locally | Other devices cannot receive these edits until connectivity returns. |
-| Reconnect to same reachable server/room | Exchange updates and converge | Must verify endpoint, room ID, and provider reconnection behavior. |
-| Open a new device | Sync from a peer/server that has the workspace updates | If the server is memory-only and no other device with the data is connected, a never-before-used device cannot recover old updates after server restart. |
-| Sync server restart | Reconnect; recover from surviving local replicas if they reconnect | Memory-only server state is not durable. Persistent server storage is out of baseline scope unless added and tested. |
+2. **Per-Field Version DAG (`src/utils/fieldConflicts.ts`):**
+   - Every edit to a shared scalar field (`dashboard.title`, `draft.temporaryCalculation`, `workflow.stage`, filters, widget configs, chart points, table cells) calls `recordFieldEdit()`.
+   - While online or editing sequentially, a device's edits update or extend the single leaf cleanly.
+   - If **both devices go offline** (or the server is stopped) and both edit the **same field** to different values, each device creates a competing leaf with the same `parentIds`.
+   - On reconnect, `readFieldConflicts(doc)` detects `> 1` leaves with distinct values and renders `FieldConflictBanner`, letting the user choose **Keep mine**, **Keep theirs**, or **Apply custom**. Resolving creates a merge version referencing all competing leaves and writes the chosen value into `workspace-v1`.
 
-## Security and privacy boundaries
+---
 
-The hackathon baseline is for non-sensitive demo data. Workspace IDs are identifiers, not authorization. The current server has no authentication or room authorization and should not be exposed publicly with sensitive data. A production system would need authenticated users, room authorization, transport security, server-side validation/rate limits, data-retention policy, and a reviewed persistence strategy. Do not place permissions in shared client state and treat them as authoritative.
+## Input Validation & UI Architecture
 
-## Risks and mitigations
+- **Validated Primitives (`src/components/ui/`):** `NumberField` and the `Temporary calculation` input validate characters before committing to `Y.Doc`, preventing invalid strings (such as letters in numeric/math fields) from entering shared state.
+- **LAN QR Handoff (`vite.config.ts`, `DeviceShare.tsx`):** At build/dev startup, Vite injects `__LAN_HOST__` from `os.networkInterfaces()`. When accessed via `localhost`, the share URL and QR code automatically rewrite `localhost` to the host's LAN IPv4 address so mobile devices can join immediately.
 
-- **LAN connectivity:** use the server host's reachable address; test firewall/network restrictions early; keep a second-device smoke test on day one.
-- **Offline vs cross-device confusion:** show separate local persistence and network connection states; test two physical devices or separate reachable clients.
-- **Server durability overclaim:** state clearly whether the server is memory-only or persistent; test restart behavior.
-- **Provider initialization race:** avoid rendering an empty default as restored data before IndexedDB has hydrated; expose a loading state.
-- **Time pressure:** implement the smallest editor and core sync first; defer visual polish and extra widget types.
+---
+
+## Operational Boundaries
+
+- **Server durability:** `server/index.ts` is a memory-only relay; restarting the server clears in-memory room state, though connected clients re-sync from their local IndexedDB replicas.
+- **Authorization:** Workspace IDs are unauthenticated room identifiers intended for non-sensitive demo workloads.

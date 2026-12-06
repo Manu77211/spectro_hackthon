@@ -1,10 +1,9 @@
 import { Calculator, Check, StickyNote, WifiOff } from 'lucide-react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { MAX_CALCULATION_LENGTH, MAX_NOTE_LENGTH, type NoteState } from '../model/schema';
 import { ConflictPanel } from './ConflictPanel';
 import { Badge } from './ui/Badge';
 import { Card } from './ui/Card';
-import { TextField } from './ui/TextField';
 
 interface NotesCardProps {
   note: NoteState;
@@ -107,7 +106,28 @@ export function NotesCard({
 }: NotesCardProps) {
   const activeBranch = note.versions.find((v) => v.id === noteBranchId) ?? note.versions[0];
   const competingVersions = note.versions.filter((v) => note.currentVersionIds.includes(v.id));
-  const calcResult = useMemo(() => evaluateCalculation(temporaryCalculation), [temporaryCalculation]);
+  const [calcDraft, setCalcDraft] = useState(temporaryCalculation);
+  const [calcError, setCalcError] = useState<string | null>(null);
+  const [calcFocused, setCalcFocused] = useState(false);
+
+  useEffect(() => {
+    if (!calcFocused) {
+      setCalcDraft(temporaryCalculation);
+      setCalcError(null);
+    }
+  }, [temporaryCalculation, calcFocused]);
+
+  const handleCalcChange = (next: string) => {
+    setCalcDraft(next);
+    if (next !== '' && !/^[0-9.,+\-*×/÷()\s%]+$/.test(next)) {
+      setCalcError('Numbers and math operators (+ - * / ( ) %) only — letters are not allowed.');
+      return;
+    }
+    setCalcError(null);
+    onChangeCalculation(next);
+  };
+
+  const calcResult = useMemo(() => evaluateCalculation(calcDraft), [calcDraft]);
 
   return (
     <div id="working-notes" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -208,15 +228,36 @@ export function NotesCard({
           )}
         </div>
 
-        <TextField
-          id="calculation-input"
-          label="Temporary calculation"
-          hideLabel
-          maxLength={MAX_CALCULATION_LENGTH}
-          value={temporaryCalculation}
-          onChange={onChangeCalculation}
-          placeholder="e.g. 25 * 1000 or (24,300 × 1.18)"
-        />
+        <div className="ui-field">
+          <label htmlFor="calculation-input" className="sr-only">
+            Temporary calculation
+          </label>
+          <input
+            id="calculation-input"
+            type="text"
+            inputMode="decimal"
+            className={`ui-input ${calcError ? 'ui-input-error' : ''}`.trim()}
+            maxLength={MAX_CALCULATION_LENGTH}
+            value={calcDraft}
+            aria-invalid={Boolean(calcError)}
+            aria-describedby={calcError ? 'calculation-input-error' : undefined}
+            onFocus={() => setCalcFocused(true)}
+            onBlur={() => {
+              setCalcFocused(false);
+              if (calcError) {
+                setCalcDraft(temporaryCalculation);
+                setCalcError(null);
+              }
+            }}
+            onChange={(event) => handleCalcChange(event.target.value)}
+            placeholder="e.g. 25 * 1000 or (24,300 × 1.18)"
+          />
+          {calcError && (
+            <p id="calculation-input-error" className="ui-field-error" role="alert">
+              {calcError}
+            </p>
+          )}
+        </div>
       </Card>
     </div>
   );

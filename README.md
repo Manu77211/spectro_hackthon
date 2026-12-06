@@ -1,45 +1,77 @@
-# StateSync Web
+# StateSync Web (SNH-WD-01)
 
-StateSync Web is a small offline-first dashboard editor that restores a user's in-progress workspace across reloads, connectivity loss, and separate devices. Its goal is to demonstrate **operational-state recovery**, not merely loading a saved dashboard: the demo includes layout, filters, selected widget, unfinished notes, and current workflow stage.
+**Websites That Resume Themselves** — an offline-first, cross-device collaborative dashboard workspace that captures and reconstructs a user's exact operational state across devices, browser reloads, and connectivity drops.
 
-> **Scope:** The initial app, sync server, control fixes, offline-first initialization, and tests are implemented. Automated tests cover disjoint Yjs edits and WebSocket disconnect/reconnect merging; the production build passes. Browser IndexedDB reload and the owner's phone/network remain manual checks.
+---
 
-## Planned demo
+## Core Capabilities
 
-1. Open a workspace on Device A and edit its dashboard, filters, selected widget, note, and stage.
-2. Observe local persistence and the sync connection status.
-3. Open the same workspace on Device B using its workspace ID or join link. Verify that remote changes appear.
-4. Disconnect Device A, make an edit, and verify it remains usable and locally persisted.
-5. Reconnect and verify that the offline edit is synchronized and both replicas converge.
-6. Make concurrent edits to demonstrate Yjs merge behavior and display a clear status/notice. The app must not claim to implement field-level history or user attribution unless those features are actually built.
+- **Operational State Capture:** Captures dashboard title, widget layout & configurations (Metrics, Area Charts, Editable Tables), active selection, open filter panels, workflow stage (`Design → Review → Complete`), working note drafts, and live temporary calculations.
+- **Offline-First Local Persistence:** Every edit is immediately persisted to the browser's IndexedDB via `y-indexeddb`, surviving page reloads and full network/server outages.
+- **Real-Time Cross-Device Sync:** Connected devices in the same workspace room synchronize live over WebSockets (`y-websocket`) backed by a Yjs CRDT document (`Y.Doc`).
+- **Explicit Conflict Detection & Resolution (Never Silently Discarded):**
+  - **Working Notes:** Uses a branching version DAG (`note-version:*` with `Y.Text` and `parentIds`). Offline edits on two devices create distinct branches, surfaced side-by-side with word-level diff highlighting (**Keep mine**, **Keep theirs**, or **Save combined note**).
+  - **All Dashboard & Form Fields:** Uses a per-field version DAG (`field-versions-v1`) alongside the shared `workspace-v1` state. If two devices edit the exact same field while offline (even if the sync server is stopped and restarted), StateSync detects the diverging edits on reconnect and prompts the user to choose **Keep mine**, **Keep theirs**, or enter a **Custom merged value**.
+- **LAN QR Code & Instant Handoff:** Automatically detects the host's LAN IPv4 address in Vite so the generated QR code and share link work directly from phones and tablets on the same network.
+- **Input Validation & Live Math:** Numeric fields enforce `inputMode="decimal"`, min/max bounds, and currency/percent formatting without committing invalid input; the **Temporary calculation** scratchpad restricts input to valid math characters and evaluates expressions live.
 
-## Planned technology
+---
 
-- **React, TypeScript, Vite:** browser UI and development/build tooling.
-- **Yjs:** shared document model and deterministic merging of concurrent updates.
-- **y-indexeddb:** per-device offline persistence.
-- **y-websocket:** communication with a WebSocket sync server.
-- **Node.js sync server:** a small Yjs WebSocket server reachable from both devices.
+## Technology Stack
 
-See [Architecture](ARCHITECTURE.md) for what each layer guarantees and [Build plan](BUILD_PLAN.md) for the original implementation plan.
+| Layer | Technology | Role |
+|---|---|---|
+| **Frontend** | React 19, TypeScript, Vite | Component UI, strict typing, fast dev/prod builds |
+| **CRDT & Sync** | Yjs, `y-indexeddb`, `y-websocket` | Deterministic state convergence, local IndexedDB persistence, WebSocket sync |
+| **Sync Relay** | Node.js, `ws`, `y-protocols` | Lightweight in-memory WebSocket relay server per workspace room |
+| **Visualization & UI** | Recharts, Framer Motion, Lucide Icons, `qrcode.react` | Interactive area charts, accessible micro-animations, icons, LAN QR codes |
+| **Testing** | Vitest, Testing Library, jsdom | Schema validation, Yjs model convergence, server integration, and UI control tests |
 
-## Prerequisites and eventual local commands
+---
 
-The app requires Node.js and npm. From this folder, install dependencies with `npm install`. Start the sync server with `npm run server` and the Vite client in a second terminal with `npm run dev`. Open the URL printed by Vite (normally `http://localhost:5173`). For production compilation run `npm run build`; run automated tests with `npm test`.
+## Quick Start
 
-## Demo network requirements
+### 1. Install dependencies
+```bash
+npm install
+```
 
-Cross-device synchronization requires both browsers to reach the same running WebSocket server and to open the same workspace ID. By default, the client connects to the frontend host's hostname on port `1234`. Run `npm run server` on the host computer, allow inbound connections to port `1234` through the firewall, and open the Vite site on Device B using the host's LAN IP (not `localhost`). Alternatively set `VITE_SYNC_URL` in a `.env` file to the server's reachable `ws://` or `wss://` address before starting Vite. The project owner confirmed same-network access from a phone; repeat on the intended judging network if it differs.
+### 2. Start the WebSocket sync server (Terminal 1)
+```bash
+npm run server
+```
+Starts the Yjs WebSocket relay on `0.0.0.0:1234`.
 
-IndexedDB provides local recovery on each browser profile; it does **not** synchronize devices. A memory-only server relays live updates but loses its room state when it restarts. Persistent server-side storage is a separate capability and will not be claimed unless implemented and tested.
+### 3. Start the frontend dev server (Terminal 2)
+```bash
+npm run dev
+```
+Opens Vite on `http://localhost:5173` and binds `0.0.0.0` for LAN access.
 
-## Documents
+### 4. Connect a second device (Phone / Tablet / Second Laptop)
+- Scan the **QR code** in the **Continue on another device** card (it automatically uses your machine's LAN IP instead of `localhost`), or open `http://<YOUR_LAN_IP>:5173/?workspace=<WORKSPACE_ID>`.
+- Ensure inbound traffic on ports `5173` and `1234` is allowed on your local firewall.
+- Optionally set `VITE_SYNC_URL=ws://<host>:1234` in `.env` to target a remote/deployed relay.
 
-- [Architecture and data flow](ARCHITECTURE.md)
-- [State schema and validation](STATE_SCHEMA.md)
-- [Two-day build plan](BUILD_PLAN.md)
-- [Test and demo plan](TEST_PLAN.md)
+### 5. Run tests & production build
+```bash
+npm test
+npm run build
+```
 
-## Important limitations
+---
 
-The sync server stores room state in memory only. Connected devices synchronize live, and each browser profile stores its own workspace in IndexedDB. Restarting the server clears server-side room state; a new device cannot fetch old data unless a device with a local copy reconnects. The server has no authentication or room authorization: use non-sensitive demo data only. Remote sync needs network access; offline edits remain on that browser until reconnection.
+## Documentation Index
+
+- [Architecture & Sync Mechanics](ARCHITECTURE.md)
+- [Workspace State Schema](STATE_SCHEMA.md)
+- [UI Changes Summary](CHANGES_UI.md)
+- [Build Plan](BUILD_PLAN.md)
+- [Test & Demo Plan](TEST_PLAN.md)
+
+---
+
+## Known Boundaries (Hackathon Scope)
+
+- The WebSocket sync server (`server/index.ts`) holds room state in memory only; restarting the server clears server-held room state, though previously connected browsers retain their local IndexedDB replicas and re-seed the room upon reconnection.
+- Workspace IDs act as room identifiers rather than authenticated access tokens; use non-sensitive demo data.

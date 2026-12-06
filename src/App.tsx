@@ -13,6 +13,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityTimeline, type ActivityEvent } from './components/ActivityTimeline';
 import { DeviceShare } from './components/DeviceShare';
+import { FieldConflictBanner } from './components/FieldConflictBanner';
 import { NotesCard } from './components/NotesCard';
 import { ResumeBanner } from './components/ResumeBanner';
 import { StatusBar } from './components/StatusBar';
@@ -44,8 +45,15 @@ import {
   updateWidgetConfig,
   updateWorkspaceField,
 } from './model/workspace';
+import {
+  readFieldConflicts,
+  recordFieldEdit,
+  resolveFieldConflict,
+  type FieldConflict,
+} from './utils/fieldConflicts';
 
 const DEFAULT_ROOM = 'my-dashboard';
+declare const __LAN_HOST__: string;
 
 function roomFromUrl(): string {
   const params = new URLSearchParams(window.location.search);
@@ -74,10 +82,20 @@ export default function App() {
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [events, setEvents] = useState<ActivityEvent[]>([]);
+  const [fieldConflicts, setFieldConflicts] = useState<FieldConflict[]>([]);
 
   const session = useWorkspace(workspaceId);
   const { workspace, doc } = session;
   const prevConnectionRef = useRef(session.connection);
+
+  useEffect(() => {
+    const syncConflicts = () => setFieldConflicts(readFieldConflicts(doc));
+    syncConflicts();
+    doc.on('update', syncConflicts);
+    return () => {
+      doc.off('update', syncConflicts);
+    };
+  }, [doc, workspace]);
 
   const pushToast = useCallback((tone: ToastMessage['tone'], message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -177,12 +195,44 @@ export default function App() {
     setMergeDraft(text);
   }, [workspace?.draft.note.currentVersionIds.join('|'), workspace?.draft.note.hasConflict]);
 
-  const update = (path: string[], value: unknown) => {
+  const update = (path: string[], value: unknown, fieldLabel?: string) => {
     try {
       setLocalError(null);
       updateWorkspaceField(doc, path, value);
+      if (fieldLabel && (typeof value === 'string' || typeof value === 'number')) {
+        recordFieldEdit(doc, `path:${path.join('.')}`, fieldLabel, String(value));
+      }
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Could not update workspace.');
+    }
+  };
+
+  const handleResolveFieldConflict = (fieldKey: string, fieldLabel: string, chosenValue: string) => {
+    try {
+      setLocalError(null);
+      if (fieldKey.startsWith('path:')) {
+        const path = fieldKey.slice('path:'.length).split('.');
+        updateWorkspaceField(doc, path, chosenValue);
+      } else if (fieldKey.startsWith('widget-config:')) {
+        const [, widgetId, key] = fieldKey.split(':');
+        updateWidgetConfig(doc, widgetId, key, chosenValue);
+      } else if (fieldKey.startsWith('chart-point:')) {
+        const [, widgetId, pointId, prop] = fieldKey.split(':');
+        if (prop === 'value') {
+          const num = Number(chosenValue);
+          if (Number.isFinite(num)) updateChartPoint(doc, widgetId, pointId, { value: num });
+        } else {
+          updateChartPoint(doc, widgetId, pointId, { label: chosenValue });
+        }
+      } else if (fieldKey.startsWith('table-cell:')) {
+        const [, widgetId, rowId, columnId] = fieldKey.split(':');
+        updateTableCell(doc, widgetId, rowId, columnId, chosenValue);
+      }
+      resolveFieldConflict(doc, fieldKey, fieldLabel, chosenValue);
+      logEvent(`Resolved conflict on ${fieldLabel}`, chosenValue);
+      pushToast('ok', `Resolved ${fieldLabel}`);
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : 'Could not resolve field conflict.');
     }
   };
 
@@ -198,7 +248,16 @@ export default function App() {
     setWorkspaceId(next);
   };
 
-  const shareUrl = `${window.location.origin}${window.location.pathname}?workspace=${encodeURIComponent(workspaceId)}`;
+  const shareOrigin = (() => {
+    const isLocal =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (isLocal && typeof __LAN_HOST__ === 'string' && __LAN_HOST__.length > 0) {
+      const port = window.location.port ? `:${window.location.port}` : '';
+      return `${window.location.protocol}//${__LAN_HOST__}${port}`;
+    }
+    return window.location.origin;
+  })();
+  const shareUrl = `${shareOrigin}${window.location.pathname}?workspace=${encodeURIComponent(workspaceId)}`;
 
   const copyJoinLink = async () => {
     try {
@@ -229,7 +288,7 @@ export default function App() {
   };
 
   const moveStage = (stage: WorkflowStage) => {
-    update(['workflow', 'stage'], stage);
+    update(['workflow', 'stage'], stage, 'Workflow stage');
     logEvent(`Moved workflow to ${stage}`);
   };
 
@@ -374,12 +433,18 @@ export default function App() {
     workspace.draft.temporaryCalculation ? ' · active calculation' : ''
   }`;
 
+  const hasAnyConflict = workspace.draft.note.hasConflict || fieldConflicts.length > 0;
+
   const handleContinue = () => {
-    const targetId = workspace.draft.note.hasConflict ? 'note-conflict' : 'dashboard-editor';
+    const targetId = workspace.draft.note.hasConflict
+      ? 'note-conflict'
+      : fieldConflicts.length > 0
+        ? 'field-conflicts'
+        : 'dashboard-editor';
     const target = document.getElementById(targetId);
     target?.scrollIntoView({ behavior: 'smooth' });
     target?.focus();
-    if (!workspace.draft.note.hasConflict && selectedWidget) {
+    if (!hasAnyConflict && selectedWidget) {
       setPulsingWidgetId(selectedWidget.id);
       window.setTimeout(() => setPulsingWidgetId(null), 1500);
     }
@@ -436,12 +501,16 @@ export default function App() {
             localReady={session.localReady}
             connection={session.connection}
             synced={session.synced}
-            hasConflict={workspace.draft.note.hasConflict}
+            hasConflict={hasAnyConflict}
             browserOnline={browserOnline}
             deviceLabels={deviceLabels}
             theme={theme}
             onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-            onConflictClick={() => document.getElementById('note-conflict')?.scrollIntoView({ behavior: 'smooth' })}
+            onConflictClick={() =>
+              document
+                .getElementById(fieldConflicts.length > 0 ? 'field-conflicts' : 'note-conflict')
+                ?.scrollIntoView({ behavior: 'smooth' })
+            }
           />
 
           <div className="page-content">
@@ -449,13 +518,15 @@ export default function App() {
               dashboardTitle={workspace.dashboard.title}
               stage={workspace.workflow.stage}
               selectedWidget={selectedWidget}
-              hasConflict={workspace.draft.note.hasConflict}
+              hasConflict={hasAnyConflict}
               unsavedSummary={unsavedSummary}
               lastDeviceLabel={lastDeviceLabel}
               onContinue={handleContinue}
             />
 
             <WorkflowStepper stage={workspace.workflow.stage} onChangeStage={moveStage} />
+
+            <FieldConflictBanner conflicts={fieldConflicts} onResolve={handleResolveFieldConflict} />
 
             {localError && (
               <p
@@ -513,7 +584,7 @@ export default function App() {
                         label="Reporting period"
                         value={workspace.filters.period ?? 'Last 30 days'}
                         options={['Last 7 days', 'Last 30 days', 'This quarter', 'Year to date']}
-                        onChange={(val) => update(['filters', 'period'], val)}
+                        onChange={(val) => update(['filters', 'period'], val, 'Reporting period filter')}
                       />
                     </div>
                     <div style={{ minWidth: 180, flex: 1 }}>
@@ -522,7 +593,7 @@ export default function App() {
                         label="Region"
                         value={workspace.filters.region ?? 'All regions'}
                         options={['All regions', 'North', 'South', 'East', 'West']}
-                        onChange={(val) => update(['filters', 'region'], val)}
+                        onChange={(val) => update(['filters', 'region'], val, 'Region filter')}
                       />
                     </div>
                   </section>
@@ -535,15 +606,31 @@ export default function App() {
                   onSelect={(id) => update(['ui', 'selectedWidgetId'], id)}
                   onRemove={removeWidgetFromWorkspace}
                   onOpenChooser={() => setWidgetChooserOpen(true)}
-                  onUpdateConfig={(widgetId, key, val) => updateWidgetConfig(doc, widgetId, key, val)}
-                  onUpdateChartPoint={(widgetId, pointId, patch) =>
-                    updateChartPoint(doc, widgetId, pointId, patch)
-                  }
+                  onUpdateConfig={(widgetId, key, val) => {
+                    updateWidgetConfig(doc, widgetId, key, val);
+                    const w = workspace.dashboard.widgets.find((item) => item.id === widgetId);
+                    const wName = String(w?.config.label ?? widgetId);
+                    recordFieldEdit(doc, `widget-config:${widgetId}:${key}`, `${wName} (${key})`, String(val));
+                  }}
+                  onUpdateChartPoint={(widgetId, pointId, patch) => {
+                    updateChartPoint(doc, widgetId, pointId, patch);
+                    const w = workspace.dashboard.widgets.find((item) => item.id === widgetId);
+                    const wName = String(w?.config.label ?? widgetId);
+                    if (patch.label !== undefined) {
+                      recordFieldEdit(doc, `chart-point:${widgetId}:${pointId}:label`, `${wName} point label`, patch.label);
+                    }
+                    if (patch.value !== undefined) {
+                      recordFieldEdit(doc, `chart-point:${widgetId}:${pointId}:value`, `${wName} point value`, String(patch.value));
+                    }
+                  }}
                   onAddChartPoint={(widgetId) => addChartPoint(doc, widgetId)}
                   onRemoveChartPoint={(widgetId, pointId) => removeChartPoint(doc, widgetId, pointId)}
-                  onUpdateTableCell={(widgetId, rowId, columnId, val) =>
-                    updateTableCell(doc, widgetId, rowId, columnId, val)
-                  }
+                  onUpdateTableCell={(widgetId, rowId, columnId, val) => {
+                    updateTableCell(doc, widgetId, rowId, columnId, val);
+                    const w = workspace.dashboard.widgets.find((item) => item.id === widgetId);
+                    const wName = String(w?.config.label ?? widgetId);
+                    recordFieldEdit(doc, `table-cell:${widgetId}:${rowId}:${columnId}`, `${wName} (${columnId})`, val);
+                  }}
                   onAddTableRow={(widgetId) => addTableRow(doc, widgetId)}
                 />
 
@@ -560,7 +647,7 @@ export default function App() {
                   onChooseBranch={chooseNoteBranch}
                   onKeepBranch={keepNoteBranch}
                   onResolveCombined={resolveConflict}
-                  onChangeCalculation={(val) => update(['draft', 'temporaryCalculation'], val)}
+                  onChangeCalculation={(val) => update(['draft', 'temporaryCalculation'], val, 'Temporary calculation')}
                 />
 
                 <Card>
@@ -570,7 +657,7 @@ export default function App() {
                     value={workspace.dashboard.title}
                     maxLength={MAX_TITLE_LENGTH}
                     required
-                    onChange={(val) => update(['dashboard', 'title'], val)}
+                    onChange={(val) => update(['dashboard', 'title'], val, 'Dashboard name')}
                   />
                 </Card>
               </div>
