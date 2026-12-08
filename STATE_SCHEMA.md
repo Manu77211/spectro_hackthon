@@ -1,74 +1,98 @@
-# Workspace State Schema
+# Workspace State Schema & Data Contract
 
-## Purpose
+## 1. Entity-Relationship Overview
 
-This document defines the planned bounded state for the StateSync dashboard-editor demo and how it should be checked. It is a design contract, not an implemented schema. The Yjs document is the collaborative source of truth; application boundaries should validate and normalize inputs before writing them.
+```mermaid
+erDiagram
+    WORKSPACE_STATE ||--o{ WIDGET_STATE : contains
+    WORKSPACE_STATE ||--|| NOTE_STATE : has
+    NOTE_STATE ||--|{ NOTE_VERSION : tracks
+    WIDGET_STATE ||--o{ CHART_POINT : "chartPoints (if chart)"
+    WIDGET_STATE ||--o{ TABLE_COLUMN : "tableColumns (if table)"
+    WIDGET_STATE ||--o{ TABLE_ROW : "tableRows (if table)"
+    FIELD_VERSIONS_MAP ||--o{ FIELD_VERSION : "per-field DAG"
+    STATESYNC_ROOMS ||--|| WORKSPACE_STATE : "persists binary state"
+```
 
-## Planned logical model
+---
+
+## 2. Logical Schema (`SCHEMA_VERSION = 2`)
+
+Defined in `src/model/schema.ts`:
 
 ```ts
-type WorkspaceState = {
-  schemaVersion: 1;
+export interface WorkspaceState {
+  schemaVersion: 2;
   workspaceId: string;
   dashboard: {
     title: string;
-    widgets: Array<{
-      id: string;
-      kind: "metric" | "chart" | "table";
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      config: Record<string, string | number | boolean>;
-    }>;
+    widgets: WidgetState[];
   };
   ui: {
     selectedWidgetId: string | null;
-    openPanel: "widgets" | "filters" | "notes" | null;
+    openPanel: 'widgets' | 'filters' | 'notes' | null;
     scrollY: number;
   };
   filters: Record<string, string>;
   draft: {
-    note: string;
+    note: NoteState;
     temporaryCalculation: string;
   };
   workflow: {
-    stage: "design" | "review" | "complete";
+    stage: 'design' | 'review' | 'complete';
   };
-};
+}
 ```
 
-The final Yjs representation may use a `Y.Map` for maps and a `Y.Array` for widgets. Implementation must consistently initialize and update those shared types; blindly inserting a plain nested object and later treating it as a Yjs shared type is invalid. The initial implementation should define one canonical initialization function and typed read/write helpers.
+### Widget Structure
+- **`metric`**: Stores `config.label`, `config.value`, `config.change`.
+- **`chart`**: Stores `config.label`, `config.period`, and `data.chartPoints` (`{ id, label, value }[]`).
+- **`table`**: Stores `config.label`, `data.tableColumns` (`{ id, label }[]`), and `data.tableRows` (`{ id, cells: Record<string, string> }[]`).
 
-## Field intent and scope
+---
 
-- `schemaVersion`: document shape version. Start with `1`; unknown versions must fail safely with a visible error instead of silently overwriting data.
-- `workspaceId`: room/workspace identity; verify it matches the room being opened.
-- `dashboard`: small editable dashboard model. Widget kinds/config are intentionally constrained.
-- `ui`: representative navigation/selection state to prove restoration. Browser-specific ephemeral state (focus, open menus, viewport dimensions) is not promised.
-- `filters`: string key/value filter selections.
-- `draft`: unsaved user work; keep this in the shared document so it survives reload and can sync.
-- `workflow.stage`: unfinished workflow progress.
-- **Not in scope:** authentication or authoritative permissions, arbitrary application databases, action queues, arbitrary code, or a full audit/history log.
+## 3. Auxiliary Schemas
 
-## Validation and normalization rules
+### Per-Field Conflict Version (`field-versions-v1`)
+```ts
+export interface FieldVersion {
+  id: string;
+  parentIds: string[];
+  fieldKey: string;      // e.g. "path:dashboard.title", "widget-config:revenue:value"
+  fieldLabel: string;    // Human-readable label shown in FieldConflictBanner
+  value: string;
+  authorLabel: string;
+  deviceId: string;
+  createdAt: number;
+  epoch?: number;
+}
+```
 
-At input/write boundaries and when reading restored state:
+### PostgreSQL Table (`statesync_rooms`)
+```sql
+CREATE TABLE IF NOT EXISTS statesync_rooms (
+  workspace_id TEXT PRIMARY KEY,
+  state        BYTEA NOT NULL,
+  summary      JSONB,
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
 
-1. Require `schemaVersion === 1` and a workspace ID matching the requested room.
-2. Enforce maximum title, note, calculation, and filter string lengths to avoid unbounded demo data.
-3. Require widget IDs to be non-empty and unique; accept only the listed widget kinds.
-4. Require coordinates to be finite non-negative integers; constrain width/height to positive integers and a documented maximum.
-5. Ensure `selectedWidgetId` is null or refers to an existing widget.
-6. Accept only the enumerated panel and workflow-stage values; constrain `scrollY` to a finite non-negative number.
-7. Treat malformed/unsupported persisted data as a recoverable error. Do not automatically replace it with a blank workspace without warning or user confirmation.
+---
 
-The implementation should use TypeScript types plus a runtime validator (a small explicit validator or an already-installed schema library). No validation dependency is assumed at planning time. Avoid claiming compile-time types validate untrusted persisted/network data.
+## 4. Runtime Validation Rules & Bounds
 
-## Yjs mapping and merge notes
+`validateWorkspace(value, expectedId)` enforces all constraints at read/write boundaries:
 
-Use stable widget IDs. Keep document initialization deterministic and idempotent so two clients do not continually rewrite different defaults. Shared fields that users can edit independently should be updated narrowly rather than replacing the entire document. Yjs resolves concurrent changes to shared types; the UI must not claim attribution or semantic conflict resolution that the schema does not record.
-
-## Evolution
-
-Increment `schemaVersion` when changing the persisted logical shape. Define an explicit migration or a safe incompatibility message before loading older documents. Do not rely on TypeScript types to migrate IndexedDB or server-held data automatically. For the hackathon, schema version 1 is the target; migration tooling is out of scope unless the shape changes during development.
+| Field | Constraint |
+|---|---|
+| `workspaceId` | `^[a-zA-Z0-9_-]{1,64}$`, must match active room |
+| `schemaVersion` | Must equal `2` (v1 documents auto-migrate via `migrateLegacyWorkspace`) |
+| `dashboard.title` | String, max `80` chars |
+| `dashboard.widgets` | Max `24` widgets; unique IDs; `x, y >= 0`; `1 <= width, height <= 12` |
+| `chartPoints` | `2–24` points; label max `20` chars; finite `value` |
+| `tableColumns` / `tableRows` | `1–8` columns (label max `40`); `0–50` rows; cell value max `120` chars |
+| `draft.note.versions` | Text max `2,000` chars; `hasConflict === (currentVersionIds.length > 1)` |
+| `draft.temporaryCalculation` | Max `300` chars; UI restricts to `0-9 . , + - * × / ÷ ( ) %` |
+| `filters` | Key and value max `80` chars each |
+| `ui.selectedWidgetId` | `null` or must reference an existing widget ID |
